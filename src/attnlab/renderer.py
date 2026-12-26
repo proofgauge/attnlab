@@ -529,7 +529,10 @@ def _hud_items(a: Analysis) -> list[tuple[str, str]]:
         items.append(("MAX ENTROPY", f"{m['uniform_entropy_bound_nats']:.2f} nats"))
     else:
         items.append(("ENTROPY", f"{m['attention_entropy_nats']:.2f} nats"))
-    items.append(("KV-CACHE", f"{m['kv_cache_mb']:.2f} MiB"))
+    if a.preset.kind == "window":
+        items.append(("STREAM KV", f"{m['streaming_cache_bytes'] / 1024**2:.2f} MiB"))
+    else:
+        items.append(("KV-CACHE", f"{m['kv_cache_mb']:.2f} MiB"))
     if a.preset.kind == "flash":
         items.append(("FLASH ERR", fmt_err(m["flash_max_abs_error"])))
     elif a.preset.kind == "window":

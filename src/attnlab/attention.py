@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import chain
 
 import numpy as np
 
@@ -46,6 +47,27 @@ def _inputs(q, k, v, mask, temperature, *, single_head=False):
     return q, k, v, mask
 
 
+def _validate_pattern(causal: bool, window: int | None, sinks: int) -> None:
+    if not isinstance(causal, (bool, np.bool_)):
+        raise ValueError("causal must be boolean")
+    if window is not None:
+        _positive_int(window, "window")
+    if isinstance(sinks, bool) or not isinstance(sinks, (int, np.integer)) or sinks < 0:
+        raise ValueError("sinks must be a nonnegative integer")
+
+
+def _allowed(qi, ki, causal, window, sinks):
+    """Mask at absolute query and key positions, including offset decode blocks."""
+    if window is None:
+        return ki <= qi if causal else np.ones((qi.size, ki.size), dtype=bool)
+    allowed = np.abs(qi - ki) < window
+    if sinks:
+        allowed |= ki < sinks
+    if causal:
+        allowed &= ki <= qi
+    return allowed
+
+
 def build_mask(
     n_q: int,
     n_k: int,
@@ -54,25 +76,14 @@ def build_mask(
     sinks: int = 0,
 ) -> np.ndarray | None:
     """Boolean mask, True = attention allowed. Queries are aligned to the end of the key axis."""
-    _positive_int(n_q, "n_q")
-    _positive_int(n_k, "n_k")
-    if window is not None:
-        _positive_int(window, "window")
-    if not isinstance(sinks, (int, np.integer)) or sinks < 0:
-        raise ValueError("sinks must be a nonnegative integer")
+    n_q = _positive_int(n_q, "n_q")
+    n_k = _positive_int(n_k, "n_k")
+    _validate_pattern(causal, window, sinks)
     if not causal and window is None and sinks == 0:
         return None
     qi = np.arange(n_q)[:, None] + (n_k - n_q)
     ki = np.arange(n_k)[None, :]
-    allowed = np.ones((n_q, n_k), dtype=bool)
-    if causal:
-        allowed &= ki <= qi
-    if window:
-        # Include the current token and at most window - 1 neighbours per side.
-        allowed &= np.abs(qi - ki) < window
-    if sinks > 0:
-        allowed |= (ki < sinks) & ((ki <= qi) | (not causal))
-    return allowed
+    return _allowed(qi, ki, causal, window, sinks)
 
 
 def causal_mask(n: int) -> np.ndarray:
@@ -216,6 +227,23 @@ class FlashStats:
         return self.standard_hbm_bytes / max(self.flash_hbm_bytes, 1)
 
 
+def _key_blocks(q_start, q_stop, n_keys, block, causal, window, sinks):
+    """Candidate key blocks for a half-open range of absolute query positions.
+
+    The union is a sink prefix plus a contiguous local band. Align to blocks
+    and remove overlap so a key is never processed twice.
+    """
+    end = max(0, min(n_keys, q_stop)) if causal else n_keys
+    if window is None:
+        return range(0, end, block)
+    radius = int(window) - 1
+    prefix = min(end, int(sinks))
+    start = max(0, q_start - radius)
+    stop = min(end, q_stop + radius)
+    first_local = max((prefix + block - 1) // block, start // block) * block
+    return chain(range(0, prefix, block), range(first_local, stop, block))
+
+
 def flash_attention(
     q: np.ndarray,
     k: np.ndarray,
@@ -228,14 +256,20 @@ def flash_attention(
     *,
     return_weights: bool = True,
     record_tiles: bool = True,
+    causal: bool = False,
+    window: int | None = None,
+    sinks: int = 0,
 ) -> tuple[np.ndarray, np.ndarray | None, FlashStats]:
     """Tiled online softmax for one query/key/value head.
 
     q: (Nq, d), k: (Nk, d), v: (Nk, dv). A boolean True allows a key.
     Return (output, weights or None, stats). Disable both optional
     diagnostics to avoid storing a score matrix and the tile trace.
+    Specify causal, window and sinks to generate a mask per tile without
+    allocating build_mask(Nq, Nk). An explicit mask further restricts keys.
     HBM and SRAM counters model the kernel, excluding diagnostics.
     """
+    _validate_pattern(causal, window, sinks)
     block_q = _positive_int(block_q, "block_q")
     block_k = _positive_int(block_k, "block_k")
     dtype_bytes = _positive_int(dtype_bytes, "dtype_bytes")
@@ -247,15 +281,29 @@ def flash_attention(
     weights = np.full((n, nk), -np.inf) if return_weights else None
     stats = FlashStats(block_q=block_q, block_k=block_k)
     streamed_keys = 0
+    pattern = causal or window is not None
+    all_blocks = range(0, nk, block_k)
     for i0 in range(0, n, block_q):
         i1 = min(n, i0 + block_q)
         qi = q[i0:i1]
         m = np.full(i1 - i0, -np.inf)
         ell = np.zeros(i1 - i0)
         acc = np.zeros((i1 - i0, dv))
-        for j0 in range(0, nk, block_k):
+        q_start, q_stop = i0 + nk - n, i1 + nk - n
+        if pattern:
+            positions = np.arange(q_start, q_stop)[:, None]
+        if pattern and not record_tiles:
+            blocks = _key_blocks(q_start, q_stop, nk, block_k, causal, window, sinks)
+        else:
+            blocks = all_blocks
+        visited = 0
+        for j0 in blocks:
+            visited += 1
             j1 = min(nk, j0 + block_k)
             allowed = None if mask is None else mask[i0:i1, j0:j1]
+            if pattern:
+                local = _allowed(positions, np.arange(j0, j1)[None, :], causal, window, sinks)
+                allowed = local if allowed is None else local & allowed
             skip = allowed is not None and not bool(allowed.any())
             if record_tiles:
                 stats.tiles.append((i0, i1, j0, j1, skip))
@@ -281,6 +329,7 @@ def flash_attention(
             acc = alpha[:, None] * acc + p @ v[j0:j1]
             m = m_new
 
+        stats.skipped_tiles += len(all_blocks) - visited
         denom = np.where(ell > 0, ell, 1.0)[:, None]
         out[i0:i1] = acc / denom
         if weights is not None:
@@ -321,13 +370,22 @@ def attention_entropy(w: np.ndarray) -> np.ndarray:
 
 
 def effective_span(w: np.ndarray, mass: float = 0.9) -> float:
-    """Mean number of keys needed to cover the given mass of each query's attention."""
+    """Mean key count covering a fraction of each row's represented mass."""
     if not 0 < mass <= 1:
         raise ValueError("mass must lie in (0, 1]")
+    w = np.asarray(w)
+    if w.ndim == 0 or w.size == 0 or not np.isfinite(w).all() or np.any(w < 0):
+        raise ValueError("weights must be nonempty, finite and nonnegative")
+    if mass == 1:
+        return float(np.mean(np.count_nonzero(w, axis=-1)))
+    # fp16 cumulative sums can stop growing even for a uniform row of 4096
+    # tokens. Use float64 and compare with the row total after quantization.
     s = np.sort(w, axis=-1)[..., ::-1]
-    c = np.cumsum(s, axis=-1)
-    counts = np.argmax(c >= mass - 1e-12, axis=-1) + 1
-    return float(np.mean(np.where(c[..., -1] == 0, 0, counts)))
+    c = np.cumsum(s, axis=-1, dtype=np.float64)
+    total = c[..., -1:]
+    threshold = total * max(0.0, mass - 1e-12)
+    counts = np.argmax(c >= threshold, axis=-1) + 1
+    return float(np.mean(np.where(total[..., 0] == 0, 0, counts)))
 
 
 def kv_cache_bytes(

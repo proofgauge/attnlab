@@ -444,6 +444,7 @@ def analyze(
             compute_saving_vs_full=round((n * (n + 1) // 2) / int(mask.sum()), 2),
             sink_mass=round(float(w[:, n // 2 :, :sinks].sum(axis=-1).mean()), 4),
             streaming_cache_tokens=min(n, win + sinks),
+            streaming_cache_bytes=int(kv_cache_bytes(min(n, win + sinks), p.n_layers, h, d)),
             attention_entropy_nats=round(float(attention_entropy(w).mean()), 4),
             effective_context_span=round(effective_span(w), 2),
         )

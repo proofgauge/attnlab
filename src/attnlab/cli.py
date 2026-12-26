@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import tempfile
 from pathlib import Path
 
 from attnlab.presets import PRESET_ORDER, analyze, list_presets
 from attnlab.renderer import render_demo_gif, render_frame, render_proof_sheet
 from attnlab.studio import serve_studio
-from attnlab.verify import verify
+from attnlab.verify import MAX_STREAM_LENGTH, verify
 
 
 def _add_args(p: argparse.ArgumentParser) -> None:
@@ -28,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="List all available presets")
     check = sub.add_parser("verify", help="Compare dense and tiled results with a scalar reference")
     check.add_argument("--seed", type=int, default=7, help="Nonnegative seed for synthetic inputs")
+    check.add_argument(
+        "--stream-length", type=int,
+        help=f"also check selected rows of a causal window with sinks (1–{MAX_STREAM_LENGTH} tokens)",
+    )
     check.add_argument("--json", help="Also save the full verification report")
     p_an = sub.add_parser("analyze", help="Run a preset and print telemetry JSON")
     _add_args(p_an)
@@ -58,16 +63,27 @@ def _kw(args) -> dict:
     return {"seq_len": args.seq_len, "heads": args.heads, "temperature": args.temperature, "window": args.window}
 
 
+def _save_report(path: str, text: str) -> None:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        report = Path(tmp) / "report.json"
+        report.write_text(text + "\n", encoding="utf-8")
+        report.replace(dest)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "verify":
         if args.seed < 0:
             parser.error("seed must be nonnegative")
-        report = verify(args.seed)
+        if args.stream_length is not None and not 1 <= args.stream_length <= MAX_STREAM_LENGTH:
+            parser.error(f"--stream-length must be between 1 and {MAX_STREAM_LENGTH}")
+        report = verify(args.seed, stream_length=args.stream_length)
         text = json.dumps(report, indent=2, allow_nan=False)
         if args.json:
-            Path(args.json).write_text(text + "\n", encoding="utf-8")
+            _save_report(args.json, text)
         print(text)
         return 0 if report["passed"] else 1
     if args.command in ("analyze", "render"):
@@ -81,16 +97,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "analyze":
         text = json.dumps(analyze(args.preset, **_kw(args)).telemetry(), indent=2, allow_nan=False)
         if args.json:
-            Path(args.json).write_text(text + "\n", encoding="utf-8")
+            _save_report(args.json, text)
         print(text)
         return 0
     if args.command == "render":
-        img, res = render_frame(args.preset, width=args.width, height=args.height, **_kw(args))
         out = Path(args.out)
+        if args.json and Path(args.json).resolve() == out.resolve():
+            parser.error("--json and --out require different files")
+        img, res = render_frame(args.preset, width=args.width, height=args.height, **_kw(args))
         out.parent.mkdir(parents=True, exist_ok=True)
         img.save(out)
         if args.json:
-            Path(args.json).write_text(json.dumps(res.telemetry(), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            _save_report(args.json, json.dumps(res.telemetry(), indent=2, allow_nan=False))
         print(f"wrote {out}")
         return 0
     if args.command == "sheet":

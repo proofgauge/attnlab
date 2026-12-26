@@ -23,6 +23,51 @@ ruff check .
 - Diagnostics: attention entropy, effective context span (90% mass), KV-cache footprint (MiB / GiB at any sequence length) and Flash vs standard HBM I/O reduction.
 - Dark ML-research renderer with glowing attention maps, tile diagrams, decay curves, a telemetry strip and a compact HUD.
 
+## Check a long sliding window
+
+```sh
+attnlab verify --seed 7 --stream-length 131072 --json reports/stream.json
+```
+
+This optional check adds one synthetic head of width 16 with a causal
+window of 17 and four sink keys. It computes every output, checks all rows
+for finite values and compares selected rows to an independent scalar sum.
+The report lists the checked indices, maximum absolute error and tile counts.
+The comparison uses the same `1e-10` tolerance as the small tests. The CLI
+accepts 1 to 131,072 positions. The full boolean mask alone would occupy
+16 GiB at the upper end. `dense_mask_bytes` estimates this hypothetical
+allocation. It does not measure peak memory.
+
+For your own arrays, pass the pattern directly instead of constructing a
+dense mask first.
+
+```python
+from attnlab import flash_attention
+import numpy as np
+
+rng = np.random.default_rng(7)
+q, k, v = (rng.standard_normal((4096, 16)) for _ in range(3))
+out, weights, stats = flash_attention(
+    q, k, v, causal=True, window=17, sinks=4, block_q=32, block_k=64,
+    return_weights=False, record_tiles=False,
+)
+assert weights is None and not stats.tiles
+print(out.shape, stats.computed_tiles, stats.skipped_tiles)
+```
+
+With both diagnostics off, only blocks intersecting the window or sink
+prefix are visited. An additional boolean `mask` can further restrict the
+allowed pairs. Tiling preserves the bottom-right alignment for unequal
+query and key lengths. Q, K, V and the complete output still reside in
+memory. Enabling weights or a full trace can restore quadratic storage.
+
+The sliding-window panel keeps its dense visual comparison. Its
+`streaming_cache_bytes` and **STREAM KV** estimate the retained KV state
+after eviction. At the defaults this is 20 tokens or 1.25 MiB, compared
+with 128 tokens or 8 MiB for the unbounded `kv_cache_bytes` value.
+`effective_span` uses the fraction of mass represented in each row and
+accumulates in float64, including when given fp16 weights.
+
 ## Presets
 
 | Preset | What it shows |
