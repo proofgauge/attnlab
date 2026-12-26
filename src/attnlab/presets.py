@@ -70,7 +70,7 @@ PRESETS: dict[str, Preset] = {
         Preset(
             "flash-tiling-sram",
             "FlashAttention SRAM Tiling",
-            "Block-tiled online softmax: exact match, HBM traffic cut by skipping the N x N matrix",
+            "Compare tiled online softmax with dense attention and estimate HBM traffic",
             "flash",
             seq_len=2048,
             n_heads=16,
@@ -81,7 +81,7 @@ PRESETS: dict[str, Preset] = {
         Preset(
             "gqa-kv-compression",
             "GQA KV-Cache Compression",
-            "MHA vs GQA (8:1) vs MQA KV-cache memory scaling across sequence length",
+            "KV-cache scaling with separate, grouped and shared key/value heads",
             "gqa",
             seq_len=96,
             n_heads=32,
@@ -92,7 +92,7 @@ PRESETS: dict[str, Preset] = {
         Preset(
             "sliding-window-sink",
             "Sliding Window + Attention Sink",
-            "Local window with initial sink tokens keeps memory and compute at O(N W)",
+            "Compare allowed pairs for full causal and windowed attention with sinks",
             "window",
             seq_len=128,
             n_heads=8,
@@ -284,6 +284,11 @@ def _fmt_bytes_mb(b: float) -> float:
     return b / 1024**2
 
 
+def _group_size(heads: int, limit: int) -> int:
+    """Largest equal-size grouping without padding up to the preset target."""
+    return next(k for k in range(min(heads, limit), 0, -1) if heads % k == 0)
+
+
 def analyze(
     preset_id: str,
     seq_len: int | None = None,
@@ -292,10 +297,14 @@ def analyze(
     window: int | None = None,
 ) -> Analysis:
     p = get_preset(preset_id)
-    n = int(seq_len or p.seq_len)
-    h = int(heads or p.n_heads)
+    n = p.seq_len if seq_len is None else int(seq_len)
+    h = p.n_heads if heads is None else int(heads)
     t = float(temperature if temperature is not None else p.temperature)
-    win = int(window or p.window or 16)
+    win = (p.window or 16) if window is None else int(window)
+    if n < 1 or h < 1 or win < 1:
+        raise ValueError("sequence length, heads and window must be positive")
+    if not np.isfinite(t) or t <= 0:
+        raise ValueError("temperature must be finite and positive")
     data: dict = {}
     m: dict = {}
 
@@ -310,14 +319,14 @@ def analyze(
             induction_score=round(_induction_score(w, tokens, names), 4),
             sink_mass_first_token=round(float(w[:, 1:, 0].mean()), 4),
         )
-        kv_heads = min(p.n_kv_heads, h)
+        kv_heads = h
     elif p.kind == "rope":
         d = p.d_head
         base = p.extra["base"]
         train = p.extra["train_ctx"]
         target = p.extra["target_ctx"]
         scale = target / train
-        dist = np.unique(np.geomspace(1, target, 420).astype(int))
+        dist = np.union1d(np.geomspace(1, target, 420).astype(int), [train, target])
         variants = {
             "RoPE base 10k (trained 4K)": rope_inv_freq(d, base),
             f"NTK-aware (base {ntk_base(base, scale, d):.0f})": rope_inv_freq(d, ntk_base(base, scale, d)),
@@ -339,12 +348,14 @@ def analyze(
         m.update(
             rope_base=base,
             scale_factor=scale,
-            kernel_at_4k_base=round(float(envs["RoPE base 10k (trained 4K)"][at[train]]), 4),
-            kernel_at_128k_yarn=round(float(list(envs.values())[2][at[target]]), 4),
-            attention_entropy_nats=round(float(np.log(n)), 4),
-            effective_context_span=float(n),
+            kernel_at_4k_base=round(float(curves["RoPE base 10k (trained 4K)"][at[train]]), 4),
+            kernel_at_128k_yarn=round(float(list(curves.values())[2][at[target]]), 4),
+            # No attention distribution is sampled in the RoPE preset.
+            uniform_entropy_bound_nats=round(float(np.log(n)), 4),
+            attention_entropy_nats=None,
+            effective_context_span=None,
         )
-        kv_heads = p.n_kv_heads
+        kv_heads = h // _group_size(h, p.n_heads // p.n_kv_heads)
     elif p.kind == "flash":
         n = max(64, min(n, 2048))
         rng = np.random.default_rng(p.seed)
@@ -357,13 +368,13 @@ def analyze(
         o_std, w_std = scaled_dot_product_attention(q, k, v, mask=mask, temperature=t)
         o_fl, w_fl, st = flash_attention(q, k, v, mask=mask, block_q=block, block_k=block, temperature=t)
         err = float(max(np.max(np.abs(o_std - o_fl)), np.max(np.abs(w_std - w_fl))))
-        lengths = np.unique(np.geomspace(256, 131072, 60).astype(int))
+        lengths = np.union1d(np.geomspace(256, 131072, 60).astype(int), [8192])
         std_io, fl_io = hbm_traffic_curve(lengths, d)
         data.update(weights=w_std, flash_weights=w_fl, stats=st, lengths=lengths, std_io=std_io, flash_io=fl_io, err_map=np.abs(w_std - w_fl))
         i8k = int(np.searchsorted(lengths, 8192))
         m.update(
             flash_max_abs_error=float(f"{err:.3e}"),
-            flash_tiles_computed=len(st.tiles) - st.skipped_tiles,
+            flash_tiles_computed=st.computed_tiles,
             flash_tiles_skipped_causal=st.skipped_tiles,
             sram_tile_kib=round(st.sram_bytes / 1024, 2),
             standard_hbm_mib=round(st.standard_hbm_bytes / 1024**2, 3),
@@ -377,10 +388,14 @@ def analyze(
     elif p.kind == "gqa":
         n = max(16, min(n, 192))
         rng = np.random.default_rng(p.seed)
-        hq = 32 if h % 1 == 0 else h
-        hq = h if h % 8 == 0 else 32
+        hq = h
+        group = _group_size(hq, 8)
+        kv_heads = hq // group
         d = p.d_head
-        kv_groups = {"MHA (32 KV heads)": hq, "GQA 8:1 (4 KV heads)": max(hq // 8, 1), "MQA (1 KV head)": 1}
+        mha = f"MHA ({hq} KV heads)"
+        gqa = f"GQA {group}:1 ({kv_heads} KV heads)"
+        mqa = "MQA (1 KV head)"
+        kv_groups = {mha: hq, gqa: kv_heads, mqa: 1}
         q = rng.standard_normal((hq, n, d))
         maps = {}
         for name, hkv in kv_groups.items():
@@ -395,17 +410,16 @@ def analyze(
         data.update(maps=maps, kv_groups=kv_groups, lengths=lengths, mem_gib=mem, q_heads=hq)
         at128 = -1
         m.update(
-            kv_cache_gib_mha_128k=round(float(mem["MHA (32 KV heads)"][at128]), 2),
-            kv_cache_gib_gqa_128k=round(float(mem["GQA 8:1 (4 KV heads)"][at128]), 2),
-            kv_cache_gib_mqa_128k=round(float(mem["MQA (1 KV head)"][at128]), 2),
-            gqa_compression_vs_mha=round(hq / max(hq // 8, 1), 2),
-            attention_entropy_nats=round(float(attention_entropy(maps["GQA 8:1 (4 KV heads)"]).mean()), 4),
-            effective_context_span=round(effective_span(maps["GQA 8:1 (4 KV heads)"]), 2),
+            kv_cache_gib_mha_128k=round(float(mem[mha][at128]), 2),
+            kv_cache_gib_gqa_128k=round(float(mem[gqa][at128]), 2),
+            kv_cache_gib_mqa_128k=round(float(mem[mqa][at128]), 2),
+            gqa_compression_vs_mha=group,
+            attention_entropy_nats=round(float(attention_entropy(maps[gqa]).mean()), 4),
+            effective_context_span=round(effective_span(maps[gqa]), 2),
         )
-        kv_heads = max(hq // 8, 1)
     elif p.kind == "window":
         n = max(32, min(n, 256))
-        win = max(2, min(win, n))
+        win = min(win, n)
         rng = np.random.default_rng(p.seed)
         d = p.d_head
         sinks = p.sinks
@@ -425,9 +439,11 @@ def analyze(
             window=win,
             sink_tokens=sinks,
             attention_density=round(allowed, 4),
-            compute_saving_vs_full=round(1.0 / max(allowed, 1e-9), 2),
+            allowed_pairs=int(mask.sum()),
+            causal_pairs=n * (n + 1) // 2,
+            compute_saving_vs_full=round((n * (n + 1) // 2) / int(mask.sum()), 2),
             sink_mass=round(float(w[:, n // 2 :, :sinks].sum(axis=-1).mean()), 4),
-            streaming_cache_tokens=win + sinks,
+            streaming_cache_tokens=min(n, win + sinks),
             attention_entropy_nats=round(float(attention_entropy(w).mean()), 4),
             effective_context_span=round(effective_span(w), 2),
         )
@@ -456,11 +472,15 @@ def analyze(
         kv_heads = h
 
     kv = kv_cache_bytes(n, p.n_layers, kv_heads, p.d_head)
+    m["kv_cache_bytes"] = int(kv)
+    # Preserve the original keys for readers of v1 telemetry (binary MiB).
+    m["kv_cache_unit"] = "MiB"
     m["kv_cache_mb"] = round(_fmt_bytes_mb(kv), 4)
     m["kv_cache_mb_at_128k"] = round(_fmt_bytes_mb(kv_cache_bytes(131072, p.n_layers, kv_heads, p.d_head)), 1)
     if "flash_max_abs_error" not in m:
         m["flash_max_abs_error"] = None
-    return Analysis(replace(p), n, h, t, win, data, m)
+    actual = replace(p, n_heads=h, n_kv_heads=kv_heads, seq_len=n, temperature=t)
+    return Analysis(actual, n, h, t, win, data, m)
 
 
 def _induction_score(w: np.ndarray, tokens: np.ndarray, names: list[str]) -> float:

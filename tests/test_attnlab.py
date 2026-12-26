@@ -173,7 +173,11 @@ def test_analyze_presets(pid):
     t = a.telemetry()
     json.dumps(t)
     assert t["preset"] == pid
-    assert t["attention_entropy_nats"] >= 0
+    if pid == "rope-long-context":
+        assert t["attention_entropy_nats"] is None
+        assert t["uniform_entropy_bound_nats"] == round(float(np.log(a.seq_len)), 4)
+    else:
+        assert t["attention_entropy_nats"] >= 0
     assert t["kv_cache_mb"] > 0
 
 
@@ -208,15 +212,16 @@ def test_render_panels(pid):
 def test_proof_sheet(tmp_path):
     out = tmp_path / "sheet.png"
     assert main(["sheet", "--out", str(out), "--width", "960", "--height", "600"]) == 0
-    assert Image.open(out).size == (960, 600)
+    with Image.open(out) as im:
+        assert im.size == (960, 600)
     assert render_proof_sheet(480, 300).size == (480, 300)
 
 
 def test_demo_gif(tmp_path):
     out = render_demo_gif(tmp_path / "demo.gif", seconds=1.0)
-    im = Image.open(out)
-    assert im.size == (480, 270)
-    assert im.n_frames > 3
+    with Image.open(out) as im:
+        assert im.size == (480, 270)
+        assert im.n_frames > 3
     assert out.stat().st_size < 8 * 1024 * 1024
 
 
@@ -229,7 +234,8 @@ def test_cli_list_analyze_render(tmp_path, capsys):
     assert data["preset"] == "gqa-kv-compression"
     png = tmp_path / "r.png"
     assert main(["render", "--preset", "sliding-window-sink", "--window", "6", "--out", str(png), "--width", "480", "--height", "270"]) == 0
-    assert Image.open(png).size == (480, 270)
+    with Image.open(png) as im:
+        assert im.size == (480, 270)
 
 
 def test_cli_bad_preset():

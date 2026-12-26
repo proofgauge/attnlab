@@ -6,14 +6,44 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-NEG = -1.0e30
+NEG = -np.inf
 
 
 def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
     m = np.max(x, axis=axis, keepdims=True)
-    e = np.exp(x - m)
-    return e / np.sum(e, axis=axis, keepdims=True)
+    # An empty row has no valid probability distribution. Use the zero
+    # vector so it contributes nothing to the output, even for Nq > Nk.
+    e = np.exp(x - np.where(np.isneginf(m), 0.0, m))
+    total = np.sum(e, axis=axis, keepdims=True)
+    return np.divide(e, total, out=np.zeros_like(e), where=total > 0)
+
+
+def _positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _inputs(q, k, v, mask, temperature, *, single_head=False):
+    # Upcast *before* the dot product. Narrow integer and fp16 matrix
+    # multiplication can overflow before the softmax ever sees the logits.
+    q, k, v = (np.asarray(x, dtype=np.float64) for x in (q, k, v))
+    if any(x.ndim < 2 or 0 in x.shape or not np.isfinite(x).all() for x in (q, k, v)):
+        raise ValueError("q, k, v must be nonempty finite matrices or batches of matrices")
+    if single_head and any(x.ndim != 2 for x in (q, k, v)):
+        raise ValueError("flash_attention expects a single head (2D matrices)")
+    if k.shape[-1] != q.shape[-1] or k.shape[-2] != v.shape[-2]:
+        raise ValueError("q and k need matching feature widths, k and v need matching lengths")
+    if not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    batch = np.broadcast_shapes(q.shape[:-2], k.shape[:-2], v.shape[:-2])
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.dtype != np.bool_:
+            raise ValueError("expected a boolean mask with True for allowed keys")
+        mask = np.broadcast_to(mask, (*batch, q.shape[-2], k.shape[-2]))
+    return q, k, v, mask
 
 
 def build_mask(
@@ -24,7 +54,13 @@ def build_mask(
     sinks: int = 0,
 ) -> np.ndarray | None:
     """Boolean mask, True = attention allowed. Queries are aligned to the end of the key axis."""
-    if not causal and not window and sinks <= 0:
+    _positive_int(n_q, "n_q")
+    _positive_int(n_k, "n_k")
+    if window is not None:
+        _positive_int(window, "window")
+    if not isinstance(sinks, (int, np.integer)) or sinks < 0:
+        raise ValueError("sinks must be a nonnegative integer")
+    if not causal and window is None and sinks == 0:
         return None
     qi = np.arange(n_q)[:, None] + (n_k - n_q)
     ki = np.arange(n_k)[None, :]
@@ -32,7 +68,8 @@ def build_mask(
     if causal:
         allowed &= ki <= qi
     if window:
-        allowed &= (qi - ki) < window
+        # Include the current token and at most window - 1 neighbours per side.
+        allowed &= np.abs(qi - ki) < window
     if sinks > 0:
         allowed |= (ki < sinks) & ((ki <= qi) | (not causal))
     return allowed
@@ -56,10 +93,12 @@ def scaled_dot_product_attention(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact attention: softmax(Q K^T / (sqrt(d_k) * T) + M) V.
 
-    q: (..., Nq, d), k/v: (..., Nk, d). Returns (output, attention weights).
+    q: (..., Nq, d), k: (..., Nk, d), v: (..., Nk, dv). Boolean True allows
+    a key. Rows with no allowed keys have zero output and zero weights.
     """
+    q, k, v, mask = _inputs(q, k, v, mask, temperature)
     d = q.shape[-1]
-    scores = np.matmul(q, np.swapaxes(k, -1, -2)) / (np.sqrt(d) * max(temperature, 1e-6))
+    scores = np.matmul(q, np.swapaxes(k, -1, -2)) / (np.sqrt(d) * temperature)
     if mask is not None:
         scores = np.where(mask, scores, NEG)
     w = softmax(scores, axis=-1)
@@ -79,6 +118,8 @@ def multi_head_attention(
     temperature: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Multi-head / GQA / MQA attention. q: (H, N, d); k, v: (Hkv, N, d) with H % Hkv == 0."""
+    if any(x.ndim != 3 or x.shape[0] == 0 for x in (q, k, v)) or k.shape[0] != v.shape[0]:
+        raise ValueError("expected 3D heads with the same positive head count for k and v")
     h, hkv = q.shape[0], k.shape[0]
     if h % hkv != 0:
         raise ValueError("number of query heads must be a multiple of KV heads")
@@ -168,6 +209,7 @@ class FlashStats:
     standard_hbm_bytes: int = 0
     flash_hbm_bytes: int = 0
     skipped_tiles: int = 0
+    computed_tiles: int = 0
 
     @property
     def reduction(self) -> float:
@@ -183,54 +225,76 @@ def flash_attention(
     block_k: int = 32,
     temperature: float = 1.0,
     dtype_bytes: int = 2,
-) -> tuple[np.ndarray, np.ndarray, FlashStats]:
-    """Block-tiled FlashAttention with online softmax (Dao et al., 2022).
+    *,
+    return_weights: bool = True,
+    record_tiles: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None, FlashStats]:
+    """Tiled online softmax for one query/key/value head.
 
-    q/k/v: (N, d). Returns (output, reconstructed attention weights, stats).
-    Fully masked tiles (e.g. above the causal diagonal) are skipped, as in causal FlashAttention.
+    q: (Nq, d), k: (Nk, d), v: (Nk, dv). A boolean True allows a key.
+    Return (output, weights or None, stats). Disable both optional
+    diagnostics to avoid storing a score matrix and the tile trace.
+    HBM and SRAM counters model the kernel, excluding diagnostics.
     """
+    block_q = _positive_int(block_q, "block_q")
+    block_k = _positive_int(block_k, "block_k")
+    dtype_bytes = _positive_int(dtype_bytes, "dtype_bytes")
+    q, k, v, mask = _inputs(q, k, v, mask, temperature, single_head=True)
     n, d = q.shape
-    nk = k.shape[0]
-    scale = 1.0 / (np.sqrt(d) * max(temperature, 1e-6))
-    out = np.zeros((n, d))
-    weights = np.zeros((n, nk))
+    nk, dv = v.shape
+    scale = 1.0 / (np.sqrt(d) * temperature)
+    out = np.zeros((n, dv))
+    weights = np.full((n, nk), -np.inf) if return_weights else None
     stats = FlashStats(block_q=block_q, block_k=block_k)
+    streamed_keys = 0
     for i0 in range(0, n, block_q):
         i1 = min(n, i0 + block_q)
         qi = q[i0:i1]
         m = np.full(i1 - i0, -np.inf)
         ell = np.zeros(i1 - i0)
-        acc = np.zeros((i1 - i0, d))
-        blocks: list[list] = []
+        acc = np.zeros((i1 - i0, dv))
         for j0 in range(0, nk, block_k):
             j1 = min(nk, j0 + block_k)
-            s = qi @ k[j0:j1].T * scale
-            if mask is not None:
-                mb = mask[i0:i1, j0:j1]
-                if not mb.any():
-                    stats.tiles.append((i0, i1, j0, j1, True))
-                    stats.skipped_tiles += 1
-                    continue
-                s = np.where(mb, s, -np.inf)
-            stats.tiles.append((i0, i1, j0, j1, False))
-            m_new = np.maximum(m, s.max(axis=1))
-            p = np.exp(s - m_new[:, None])
-            alpha = np.where(np.isneginf(m), 0.0, np.exp(np.minimum(m - m_new, 0.0)))
+            allowed = None if mask is None else mask[i0:i1, j0:j1]
+            skip = allowed is not None and not bool(allowed.any())
+            if record_tiles:
+                stats.tiles.append((i0, i1, j0, j1, skip))
+            if skip:
+                stats.skipped_tiles += 1
+                continue
+
+            stats.computed_tiles += 1
+            streamed_keys += j1 - j0
+            scores = qi @ k[j0:j1].T * scale
+            if allowed is not None:
+                scores[~allowed] = -np.inf
+            if weights is not None:
+                weights[i0:i1, j0:j1] = scores
+
+            # Some rows may see their first valid key several tiles later.
+            # Keep m=-inf for such rows, but never subtract (-inf) from itself.
+            m_new = np.maximum(m, scores.max(axis=1))
+            shift = np.where(np.isneginf(m_new), 0.0, m_new)
+            p = np.exp(scores - shift[:, None])
+            alpha = np.exp(m - shift)
             ell = alpha * ell + p.sum(axis=1)
             acc = alpha[:, None] * acc + p @ v[j0:j1]
-            for b in blocks:
-                b[2] = b[2] * alpha[:, None]
-            blocks.append([j0, j1, p])
             m = m_new
-        out[i0:i1] = acc / ell[:, None]
-        for b0, b1, pb in blocks:
-            weights[i0:i1, b0:b1] = pb / ell[:, None]
-    stats.sram_bytes = int((block_q * d + 2 * block_k * d + block_q * block_k) * dtype_bytes)
-    stats.standard_hbm_bytes = int((4 * n * d + 4 * n * nk) * dtype_bytes)
-    n_kt = int(np.ceil(nk / block_k))
-    computed = len(stats.tiles) - stats.skipped_tiles
-    kv_passes = computed / max(n_kt, 1)  # number of times K,V are streamed from HBM
-    stats.flash_hbm_bytes = int((2 * n * d + 2 * kv_passes * nk * d) * dtype_bytes)
+
+        denom = np.where(ell > 0, ell, 1.0)[:, None]
+        out[i0:i1] = acc / denom
+        if weights is not None:
+            # Normalize once, without repeatedly rescaling previous tiles.
+            rows = weights[i0:i1]
+            rows -= np.where(np.isneginf(m), 0.0, m)[:, None]
+            np.exp(rows, out=rows)
+            rows /= denom
+
+    # One read of Q, one write of O, and only the K/V rows actually
+    # streamed for each query block (including short edge tiles).
+    stats.sram_bytes = (block_q * d + block_k * (d + dv) + block_q * block_k) * dtype_bytes
+    stats.standard_hbm_bytes = ((n + nk) * (d + dv) + 4 * n * nk) * dtype_bytes
+    stats.flash_hbm_bytes = (n + streamed_keys) * (d + dv) * dtype_bytes
     return out, weights, stats
 
 
@@ -240,7 +304,7 @@ def hbm_traffic_curve(
     """Standard vs FlashAttention HBM I/O (bytes). Flash re-reads K,V once per Q block of M/(4d) rows."""
     lengths = np.asarray(lengths, dtype=np.float64)
     std = (4 * lengths * d + 4 * lengths**2) * dtype_bytes
-    bq = max(16.0, sram_elems / (4.0 * d))
+    bq = max(1, sram_elems // (4 * d))
     flash = (2 * lengths * d + 2 * np.ceil(lengths / bq) * lengths * d) * dtype_bytes
     return std, flash
 
@@ -252,16 +316,18 @@ def hbm_traffic_curve(
 
 def attention_entropy(w: np.ndarray) -> np.ndarray:
     """Shannon entropy (nats) per query row. w: (..., Nq, Nk)."""
-    p = np.clip(w, 1e-300, 1.0)
+    p = np.clip(np.asarray(w, dtype=np.float64), 1e-300, 1.0)
     return -np.sum(w * np.log(p), axis=-1)
 
 
 def effective_span(w: np.ndarray, mass: float = 0.9) -> float:
     """Mean number of keys needed to cover the given mass of each query's attention."""
+    if not 0 < mass <= 1:
+        raise ValueError("mass must lie in (0, 1]")
     s = np.sort(w, axis=-1)[..., ::-1]
     c = np.cumsum(s, axis=-1)
     counts = np.argmax(c >= mass - 1e-12, axis=-1) + 1
-    return float(np.mean(counts))
+    return float(np.mean(np.where(c[..., -1] == 0, 0, counts)))
 
 
 def kv_cache_bytes(
