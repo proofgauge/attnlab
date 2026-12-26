@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from attnlab._delivery import staged
 from attnlab.presets import PRESET_ORDER, Analysis, analyze, get_preset
 
 BG = (5, 6, 11)
@@ -692,6 +693,15 @@ def render_proof_sheet(width: int = 1920, height: int = 1200) -> Image.Image:
     return sheet
 
 
+def _gif_delays(count: int, seconds: float) -> list[int]:
+    """Round cumulative times on the GIF clock so rounding error cannot accumulate."""
+    ticks = max(1, round(100 * seconds))
+    if count < 1 or ticks < count or ticks > 65535 * count:
+        raise ValueError("GIF duration must fit the available frames in centiseconds")
+    stops = [(i * ticks + count // 2) // count for i in range(count + 1)]
+    return [(b - a) * 10 for a, b in zip(stops[:-1], stops[1:], strict=True)]
+
+
 def render_demo_gif(
     out: str | Path,
     width: int = 480,
@@ -716,15 +726,16 @@ def render_demo_gif(
             im = compose_panel(heads, width, height, progress=prog)
         frames.append(im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE))
     out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(
-        out,
-        save_all=True,
-        append_images=frames[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
+    delays = _gif_delays(len(frames), seconds)
+    with staged(out) as files:
+        frames[0].save(
+            files[out],
+            save_all=True,
+            append_images=frames[1:],
+            duration=delays,
+            loop=0,
+            optimize=True,
+        )
     return out
 
 
