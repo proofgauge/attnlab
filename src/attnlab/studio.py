@@ -76,6 +76,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>attnlab studio</title>
 <style>
+:root { color-scheme: dark; }
  :root { --bg:#05060b; --panel:#0a0c14; --border:#262c40; --text:#e4ecfa; --muted:#808ca6; --accent:#3ce6ff; --amber:#ffaa46; }
  * { box-sizing:border-box; }
  body { margin:0; font-family: ui-monospace, Menlo, monospace; background:var(--bg); color:var(--text); }
