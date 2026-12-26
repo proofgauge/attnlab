@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 from attnlab.presets import PRESET_ORDER, analyze, list_presets
 from attnlab.renderer import render_demo_gif, render_frame, render_proof_sheet
 from attnlab.studio import serve_studio
+from attnlab.verify import verify
 
 
 def _add_args(p: argparse.ArgumentParser) -> None:
@@ -24,6 +26,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="attnlab 1.0.0")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="List all available presets")
+    check = sub.add_parser("verify", help="Compare dense and tiled results with a scalar reference")
+    check.add_argument("--seed", type=int, default=7, help="Nonnegative seed for synthetic inputs")
+    check.add_argument("--json", help="Also save the full verification report")
     p_an = sub.add_parser("analyze", help="Run a preset and print telemetry JSON")
     _add_args(p_an)
     p_an.add_argument("--json", default=None, help="Optional path to write telemetry JSON")
@@ -54,13 +59,27 @@ def _kw(args) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "verify":
+        if args.seed < 0:
+            parser.error("seed must be nonnegative")
+        report = verify(args.seed)
+        text = json.dumps(report, indent=2, allow_nan=False)
+        if args.json:
+            Path(args.json).write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0 if report["passed"] else 1
+    if args.command in ("analyze", "render"):
+        for key, value in _kw(args).items():
+            if value is not None and (value <= 0 or not math.isfinite(value)):
+                parser.error(f"--{key.replace('_', '-')} must be finite and positive")
     if args.command == "list":
         for s in list_presets():
             print(f"{s.preset_id:<26} N={s.seq_len:<5} H={s.n_heads:<3} {s.title} - {s.subtitle}")
         return 0
     if args.command == "analyze":
-        text = json.dumps(analyze(args.preset, **_kw(args)).telemetry(), indent=2)
+        text = json.dumps(analyze(args.preset, **_kw(args)).telemetry(), indent=2, allow_nan=False)
         if args.json:
             Path(args.json).write_text(text + "\n", encoding="utf-8")
         print(text)
@@ -71,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         img.save(out)
         if args.json:
-            Path(args.json).write_text(json.dumps(res.telemetry(), indent=2) + "\n", encoding="utf-8")
+            Path(args.json).write_text(json.dumps(res.telemetry(), indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(f"wrote {out}")
         return 0
     if args.command == "sheet":
