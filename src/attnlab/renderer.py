@@ -6,8 +6,9 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from attnlab._delivery import staged
 from attnlab.presets import PRESET_ORDER, Analysis, analyze, get_preset
 
 BG = (5, 6, 11)
@@ -20,6 +21,7 @@ AMBER = (255, 170, 70)
 MAGENTA = (255, 90, 190)
 LIME = (140, 255, 120)
 VIOLET = (160, 120, 255)
+MASKED = (9, 10, 17)
 
 _FONT_DIRS = [Path("/usr/share/fonts/truetype/dejavu"), Path("/usr/share/fonts/truetype/liberation")]
 
@@ -62,15 +64,22 @@ def colormap(x: np.ndarray) -> np.ndarray:
 
 
 def heat(w: np.ndarray, gamma: float = 0.45, mask: np.ndarray | None = None, glow: float = 0.0) -> Image.Image:
-    m = np.max(w) if np.max(w) > 0 else 1.0
-    x = (np.clip(w, 0, None) / m) ** gamma
-    rgb = colormap(x)
-    if mask is not None:
-        rgb[~mask] = np.array([9, 10, 17], dtype=np.uint8)
+    """Scale visible values only. Keep masked cells dark even beside bright keys."""
+    values = np.clip(w, 0, None)
+    hidden = None if mask is None else np.logical_not(mask)
+    if hidden is not None:
+        values[hidden] = 0
+    peak = values.max()
+    values = (values / (peak if peak > 0 else 1.0)) ** gamma
+    rgb = colormap(values)
+    if hidden is not None:
+        rgb[hidden] = MASKED
     img = Image.fromarray(rgb, "RGB")
     if glow > 0:
         g = img.filter(ImageFilter.GaussianBlur(glow))
-        img = Image.blend(img, Image.fromarray(np.clip(np.asarray(g, dtype=int) * 1 + np.asarray(img, dtype=int), 0, 255).astype(np.uint8)), 0.55)
+        img = Image.blend(img, ImageChops.add(img, g), 0.55)
+        if hidden is not None:
+            img.paste(MASKED, (0, 0, *img.size), Image.fromarray(hidden))
     return img
 
 
@@ -120,11 +129,15 @@ def chart(
     vlines: list[tuple[float, str]] | None = None,
     title: str | None = None,
     ylim: tuple[float, float] | None = None,
+    index_ticks: bool = False,
 ) -> Image.Image:
     w, h = size
     img = Image.new("RGB", size, PANEL)
     d = ImageDraw.Draw(img)
-    left, right, top, bot = 66, 14, 26 if title else 12, 34
+    left, right, top, bot = 66, 20, 26 if title else 12, 34
+    side_legend = title is None and w >= 650
+    if side_legend:
+        right = 190
     if h < top + bot + 24:
         top, bot = min(top, 6), min(bot, 14)
         title = None
@@ -157,6 +170,7 @@ def chart(
 
     # grid
     if title:
+        title = f"{title}  [{ylabel}]"
         text(d, (left, 6), title, 12, TEXT, bold=True)
     for k in range(5):
         gy = top + ph * k / 4
@@ -166,9 +180,12 @@ def chart(
         text(d, (left - 6, gy), lab, 10, MUTED, anchor="rm")
     for k in range(5):
         gx = left + pw * k / 4
-        d.line([gx, top, gx, top + ph], fill=(24, 28, 42))
         val = x0 + (x1 - x0) * k / 4
         raw = 10**val if logx else val
+        if index_ticks:
+            raw = round(raw)
+            gx = float(X(raw))
+        d.line([gx, top, gx, top + ph], fill=(24, 28, 42))
         lab = f"{raw / 1024:.0f}K" if raw >= 1024 else f"{raw:.3g}"
         text(d, (gx, top + ph + 4), lab, 10, MUTED, anchor="ma")
     d.rectangle([left, top, left + pw, top + ph], outline=BORDER)
@@ -193,16 +210,14 @@ def chart(
             d = ImageDraw.Draw(img)
             d.line(pts, fill=col, width=2)
     # legend
-    lx, ly = left + 10, top + 8
+    lx, ly = (w - right + 18, top + 6) if side_legend else (left + 10, top + 8)
     for name, _, _, col in series:
         d.line([lx, ly + 6, lx + 18, ly + 6], fill=col, width=3)
         text(d, (lx + 24, ly), name, 11, TEXT)
         ly += 15
     text(d, (left + pw / 2, h - 6), xlabel, 11, MUTED, anchor="ms")
-    if title is None and h >= 150:
-        text(d, (left, 2), ylabel, 10, MUTED, anchor="la")
-    elif title:
-        title = f"{title}  [{ylabel}]"
+    if side_legend:
+        text(d, (lx, h - 6), ylabel, 11, MUTED, anchor="ls")
     return img
 
 
@@ -227,11 +242,10 @@ def _heads_panel(a: Analysis, size, progress: float | None):
         r, c = divmod(i, cols)
         x0, y0 = int(c * cw) + 8, int(r * ch) + 20
         x1, y1 = int((c + 1) * cw) - 8, int((r + 1) * ch) - 6
-        m = W[i].copy()
+        m = W[i]
         vis_mask = np.tril(np.ones_like(m, dtype=bool))
         if upto < n:
             vis_mask[upto:] = False
-            m[upto:] = 0
         hm = heat(m, gamma=0.5, mask=vis_mask, glow=1.2)
         paste_fit(img, hm, (x0, y0, x1, y1))
         text(d, (x0, y0 - 16), f"H{i}  {names[i]}", 12, CYAN if i % 2 == 0 else AMBER, bold=True)
@@ -328,10 +342,13 @@ def _flash_panel(a: Analysis, size, progress: float | None):
             col = (50, 40, 60) if t_i < done else (30, 32, 46)
         else:
             col = (70, 90, 130) if t_i < done else (36, 42, 62)
-        d.rectangle([bx0, by0, bx1, by1], outline=col)
+        d.rectangle([bx0, by0, max(bx0, bx1), max(by0, by1)], outline=col)
     if active is not None:
         i0, i1, j0, j1, skipped = active
-        d.rectangle([x0 + j0 * sx, y0 + i0 * sx, x0 + j1 * sx - 1, y0 + i1 * sx - 1], outline=AMBER if not skipped else MAGENTA, width=3)
+        d.rectangle(
+            [x0 + j0 * sx, y0 + i0 * sx, x0 + max(j0 * sx, j1 * sx - 1), y0 + max(i0 * sx, i1 * sx - 1)],
+            outline=AMBER if not skipped else MAGENTA, width=3,
+        )
     d.rectangle([x0 - 1, y0 - 1, x0 + side, y0 + side], outline=BORDER)
     text(d, (x0, 8), f"Q x K^T tiles  {st.block_q}x{st.block_k}  (amber = active)", 11, TEXT, bold=True)
     text(d, (x0 + side / 2, y0 + side + 4), "key index", 10, MUTED, anchor="ma")
@@ -351,14 +368,14 @@ def _flash_panel(a: Analysis, size, progress: float | None):
     by = 26 + eside + 26
     text(d, (rx0, by - 16), "HBM traffic per head (fp16)", 11, TEXT, bold=True)
     std_b, fl_b = st.standard_hbm_bytes, st.flash_hbm_bytes
-    bw = rw - 70
+    bw = max(1, rw - 140)
     for k, (lab, val, col) in enumerate([("Standard", std_b, MAGENTA), ("Flash", fl_b, CYAN), ("SRAM tile", st.sram_bytes, AMBER)]):
         yy = by + k * 20
-        ln = int(bw * val / std_b)
+        ln = int(bw * val / max(std_b, st.sram_bytes))
         d.rectangle([rx0 + 62, yy, rx0 + 62 + max(ln, 2), yy + 13], fill=col)
         text(d, (rx0, yy), lab, 10, MUTED)
         text(d, (rx0 + 66 + max(ln, 2), yy), f"{val / 1024:.0f} KiB", 10, TEXT)
-    text(d, (rx0, by + 64), f"reduction {st.reduction:.2f}x @N={n}   {a.metrics['hbm_io_reduction_at_8k']:.1f}x @8K", 11, AMBER, bold=True)
+    text(d, (rx0, by + 64), f"causal {st.reduction:.2f}x @N={n}   dense {a.metrics['hbm_io_reduction_at_8k']:.1f}x @8K", 11, AMBER, bold=True)
     return img
 
 
@@ -373,8 +390,8 @@ def _gqa_panel(a: Analysis, size, progress: float | None):
     cw = w / 3
     for i, nm in enumerate(names):
         W = maps[nm]
-        # show query head 0 and head 9 side by side-ish: use head 0
-        m = W[min(i * 9, W.shape[0] - 1)]
+        # Compare the same query head across all three layouts.
+        m = W[0]
         hm = heat(m, gamma=0.4, mask=np.tril(np.ones_like(m, dtype=bool)), glow=1.0)
         x0 = int(i * cw) + 8
         paste_fit(img, hm, (x0, 22, int((i + 1) * cw) - 8, top_h - 4))
@@ -410,29 +427,31 @@ def _window_panel(a: Analysis, size, progress: float | None):
     mean = W.mean(axis=0)
     upto = n if progress is None else max(2, int(round(progress * n)))
     vis = mask.copy()
-    m = mean.copy()
     if upto < n:
         vis[upto:] = False
-        m[upto:] = 0
     left_w = int(w * 0.55)
     side = min(left_w - 40, h - 44)
-    hm = heat(m, gamma=0.45, mask=vis, glow=1.0)
-    arr = np.asarray(hm).copy()
-    arr[(~mask) & vis] = np.array([12, 13, 22], dtype=np.uint8)
-    hm = Image.fromarray(arr)
+    hm = heat(mean, gamma=0.45, mask=vis, glow=1.0)
     box = paste_fit(img, hm, (34, 26, 34 + side, 26 + side))
-    bx0, by0, bx1, by1 = box
+    bx0, _, bx1, by1 = box
     sx = (bx1 - bx0) / n
     sinks = a.data["sinks"]
-    d.rectangle([bx0, by0, bx0 + sinks * sx, by1], outline=AMBER, width=2)
-    text(d, (bx0 + sinks * sx + 4, by0 + 4), "sink tokens", 10, AMBER)
+    # Keep the annotation outside the data rectangle, including for a narrow sink band.
+    end = bx0 + round(sinks * sx)
+    d.line([bx0, by1 + 8, end - 1, by1 + 8], fill=AMBER, width=2)
+    text(d, (end + 5, by1 + 8), f"sink keys 0–{sinks - 1}", 10, AMBER, anchor="lm")
+    text(d, (bx1, by1 + 8), "rows = queries   columns = keys", 10, MUTED, anchor="rm")
     text(d, (34, 8), f"window W={a.window}, sinks={sinks}  (mean over {W.shape[0]} heads)", 11, TEXT, bold=True)
+    pairs = f"{a.metrics['allowed_pairs']:,} of {a.metrics['causal_pairs']:,} causal pairs"
+    text(d, (left_w - 12, 8), pairs, 11, CYAN, bold=True, anchor="ra")
     # right: per-query receptive field + memory
     rx0 = left_w + 8
     rw = w - rx0 - 8
     lengths = a.data["lengths"].astype(float)
-    full = lengths**2
-    sw = lengths * (a.window + sinks)
+    # At query i the union of local and sink keys has min(i+1, window+sinks) entries.
+    full = lengths * (lengths + 1) / 2
+    span = np.minimum(lengths, a.window + sinks)
+    sw = span * lengths - span * (span - 1) / 2
     cut = len(lengths) if progress is None else max(3, int(progress * len(lengths)))
     ch = chart(
         (rw, h),
@@ -441,10 +460,10 @@ def _window_panel(a: Analysis, size, progress: float | None):
             ("Window+sink  O(N W)", lengths[:cut], sw[:cut], CYAN),
         ],
         "sequence length",
-        "attention scores computed",
+        "allowed query-key pairs",
         logx=True,
         logy=True,
-        title="Compute / memory scaling",
+        title="Scaling",
     )
     img.paste(ch, (rx0, 0))
     return img
@@ -461,7 +480,7 @@ def _vit_panel(a: Analysis, size, progress: float | None, query: int | None = No
     sem = [i for i, k in enumerate(kinds) if k == "semantic-global"]
     loc = [i for i, k in enumerate(kinds) if k == "spatial-local"]
     sem_map = W[sem].mean(axis=0) if sem else W.mean(axis=0)
-    loc_map = W[loc].mean(axis=0) if loc else W.mean(axis=0)
+    loc_map = W[loc].mean(axis=0) if loc else np.zeros_like(sem_map)
     if query is None:
         cand = np.argwhere(labels == 3)
         if len(cand) == 0:
@@ -476,7 +495,7 @@ def _vit_panel(a: Analysis, size, progress: float | None, query: int | None = No
     panels = []
     p0 = pic.resize((side, side), Image.Resampling.LANCZOS)
     panels.append(("input patches", p0))
-    for name, M, gam in [("semantic heads", sem_map, 0.5), ("spatial-local heads", loc_map, 0.5)]:
+    for name, M, gam in [("semantic heads", sem_map, 0.5), ("spatial-local heads" if loc else "no local head", loc_map, 0.5)]:
         att = M[query].reshape(g, g)
         hm = heat(att, gamma=gam, glow=1.5).resize((side, side), Image.Resampling.BICUBIC)
         over = Image.blend(pic.resize((side, side), Image.Resampling.LANCZOS), hm, 0.72)
@@ -518,14 +537,20 @@ _PANELS = {
 def _hud_items(a: Analysis) -> list[tuple[str, str]]:
     m = a.metrics
     items = [("HEADS", str(a.n_heads)), ("SEQ LEN", str(a.seq_len)), ("D_K", str(a.preset.d_head))]
-    items.append(("ENTROPY", f"{m['attention_entropy_nats']:.2f} nats"))
-    items.append(("KV-CACHE", f"{m['kv_cache_mb']:.2f} MB"))
+    if m["attention_entropy_nats"] is None:
+        items.append(("MAX ENTROPY", f"{m['uniform_entropy_bound_nats']:.2f} nats"))
+    else:
+        items.append(("ENTROPY", f"{m['attention_entropy_nats']:.2f} nats"))
+    if a.preset.kind == "window":
+        items.append(("STREAM KV", f"{m['streaming_cache_bytes'] / 1024**2:.2f} MiB"))
+    else:
+        items.append(("KV-CACHE", f"{m['kv_cache_mb']:.2f} MiB"))
     if a.preset.kind == "flash":
         items.append(("FLASH ERR", fmt_err(m["flash_max_abs_error"])))
     elif a.preset.kind == "window":
         items.append(("WINDOW", str(a.window)))
     elif a.preset.kind == "gqa":
-        items.append(("KV HEADS", "32 / 4 / 1"))
+        items.append(("KV HEADS", " / ".join(map(str, a.data["kv_groups"].values()))))
     elif a.preset.kind == "rope":
         items.append(("SCALE", f"x{m['scale_factor']:.0f}"))
     else:
@@ -555,9 +580,12 @@ def _telemetry_series(a: Analysis) -> list[tuple[str, np.ndarray, tuple[int, int
         out.append(("Flash HBM", np.stack([L, a.data["flash_io"] / 1024**2], axis=1), CYAN, ""))
         return out
     if p.kind == "gqa":
-        L = a.data["lengths"].astype(float)
-        for (nm, mem), col in zip(a.data["mem_gib"].items(), [MAGENTA, CYAN, LIME], strict=True):
-            out.append((nm.split(" (")[0] + " KV", np.stack([L, mem], axis=1), col, ""))
+        positions = np.arange(a.seq_len)
+        for (name, weights), color in zip(
+            a.data["maps"].items(), [MAGENTA, CYAN, LIME], strict=True
+        ):
+            entropy = attention_rows(weights).mean(axis=0)
+            out.append((name.split(" (")[0], np.column_stack((positions, entropy)), color, ""))
         return out
     if p.kind == "window":
         W = a.data["weights"]
@@ -566,7 +594,9 @@ def _telemetry_series(a: Analysis) -> list[tuple[str, np.ndarray, tuple[int, int
         mean = W.mean(axis=0)
         sinks = a.data["sinks"]
         out.append(("sink mass", np.stack([x, mean[:, :sinks].sum(axis=1)], axis=1), AMBER, ""))
-        out.append(("entropy", np.stack([x, attention_rows(mean) / max(attention_rows(mean).max(), 1e-9)], axis=1), CYAN, ""))
+        entropy = attention_rows(mean)
+        scaled = entropy / max(entropy.max(), 1e-9)
+        out.append(("map entropy / peak", np.stack([x, scaled], axis=1), CYAN, ""))
         return out
     W = a.data["weights"]
     g = a.data["grid"]
@@ -588,14 +618,14 @@ def attention_rows(w: np.ndarray) -> np.ndarray:
 def _strip(a: Analysis, size: tuple[int, int]) -> Image.Image:
     w, h = size
     series = _telemetry_series(a)
-    logx = a.preset.kind in ("rope", "flash", "gqa")
-    logy = a.preset.kind in ("flash", "gqa")
+    logx = a.preset.kind in ("rope", "flash")
+    logy = a.preset.kind == "flash"
     tuples = [(nm, s[:, 0], s[:, 1], c) for nm, s, c, _ in series]
     xlabel = {
         "heads": "query position",
         "rope": "relative distance",
         "flash": "sequence length",
-        "gqa": "sequence length",
+        "gqa": "query position",
         "window": "query position",
         "vit": "patch index",
     }[a.preset.kind]
@@ -603,17 +633,29 @@ def _strip(a: Analysis, size: tuple[int, int]) -> Image.Image:
         "heads": "entropy (nats)",
         "rope": "RoPE kernel",
         "flash": "HBM MiB",
-        "gqa": "KV GiB",
+        "gqa": "mean entropy (nats)",
         "window": "fraction",
         "vit": "mass",
     }[a.preset.kind]
-    return chart((w, h), tuples, xlabel, ylabel, logx=logx, logy=logy)
+    return chart(
+        (w, h), tuples, xlabel, ylabel, logx=logx, logy=logy,
+        index_ticks=a.preset.kind in {"heads", "window", "vit", "gqa"},
+        ylim=(0.0, 1.0) if a.preset.kind in {"window", "vit"} else None,
+    )
 
 
 def compose_panel(a: Analysis, width: int = 960, height: int = 540, progress: float | None = None, header: bool = True) -> Image.Image:
+    if width < 1 or height < 1:
+        raise ValueError("image dimensions must be positive")
+    if width < 960 or height < 540:
+        scale = max(960 / width, 540 / height)
+        # Keep the layout legible at thumbnail sizes without allocating a
+        # huge canvas for extremely wide or tall custom aspect ratios.
+        frame = compose_panel(a, min(1920, round(width * scale)), min(1080, round(height * scale)), progress, header)
+        return frame.resize((width, height), Image.Resampling.LANCZOS)
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
-    s = width / 960.0
+    s = min(width / 960.0, height / 540.0)
     head_h = int(46 * s) if header else 0
     strip_h = int(118 * s)
     body_h = height - head_h - strip_h
@@ -624,7 +666,7 @@ def compose_panel(a: Analysis, width: int = 960, height: int = 540, progress: fl
         d.rectangle([0, 0, width, head_h], fill=(8, 9, 16))
         d.line([0, head_h - 1, width, head_h - 1], fill=BORDER)
         text(d, (int(14 * s), int(7 * s)), "attnlab", int(15 * s), CYAN, bold=True)
-        text(d, (int(76 * s), int(9 * s)), a.preset.title, int(13 * s), TEXT, bold=True)
+        text(d, (int(88 * s), int(9 * s)), a.preset.title, int(13 * s), TEXT, bold=True)
         text(d, (int(14 * s), int(27 * s)), a.preset.subtitle, int(10 * s), MUTED)
         items = _hud_items(a)
         x = width - int(12 * s)
@@ -645,6 +687,12 @@ def render_frame(preset_id: str, width: int = 960, height: int = 540, **kw) -> t
 
 
 def render_proof_sheet(width: int = 1920, height: int = 1200) -> Image.Image:
+    if width < 1 or height < 1:
+        raise ValueError("sheet dimensions must be positive")
+    if width < 1920 or height < 1200:
+        return render_proof_sheet(max(width, 1920), max(height, 1200)).resize(
+            (width, height), Image.Resampling.LANCZOS
+        )
     sheet = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(sheet)
     top = 64
@@ -662,6 +710,15 @@ def render_proof_sheet(width: int = 1920, height: int = 1200) -> Image.Image:
     return sheet
 
 
+def _gif_delays(count: int, seconds: float) -> list[int]:
+    """Round cumulative times on the GIF clock so rounding error cannot accumulate."""
+    ticks = max(1, round(100 * seconds))
+    if count < 1 or ticks < count or ticks > 65535 * count:
+        raise ValueError("GIF duration must fit the available frames in centiseconds")
+    stops = [(i * ticks + count // 2) // count for i in range(count + 1)]
+    return [(b - a) * 10 for a, b in zip(stops[:-1], stops[1:], strict=True)]
+
+
 def render_demo_gif(
     out: str | Path,
     width: int = 480,
@@ -670,29 +727,32 @@ def render_demo_gif(
     seconds: float = 6.0,
 ) -> Path:
     """FlashAttention tiles sweeping across Q x K^T, then causal GPT heads forming token by token."""
-    n_frames = int(round(fps * seconds))
+    if not 1 <= fps <= 100 or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("GIF needs 1 to 100 fps and positive, finite seconds")
+    n_frames = max(1, int(round(fps * seconds)))
     half = n_frames // 2
     flash = analyze("flash-tiling-sram")
     heads = analyze("causal-gpt-heads")
     frames = []
     for f in range(n_frames):
         if f < half:
-            prog = min(1.0, (f + 1) / (half - 2))
+            prog = min(1.0, (f + 1) / max(1, half - 2))
             im = compose_panel(flash, width, height, progress=prog)
         else:
-            prog = min(1.0, (f - half + 1) / (n_frames - half - 2))
+            prog = min(1.0, (f - half + 1) / max(1, n_frames - half - 2))
             im = compose_panel(heads, width, height, progress=prog)
         frames.append(im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE))
     out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(
-        out,
-        save_all=True,
-        append_images=frames[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
+    delays = _gif_delays(len(frames), seconds)
+    with staged(out) as files:
+        frames[0].save(
+            files[out],
+            save_all=True,
+            append_images=frames[1:],
+            duration=delays,
+            loop=0,
+            optimize=True,
+        )
     return out
 
 

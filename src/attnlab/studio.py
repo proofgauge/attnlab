@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import threading
 from collections import OrderedDict
 from http import HTTPStatus
@@ -22,9 +23,9 @@ def _num(qs: dict, key: str, cast, lo, hi):
         return None
     try:
         v = cast(float(qs[key][0]))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-    return max(lo, min(hi, v))
+    return max(lo, min(hi, v)) if math.isfinite(v) else None
 
 
 def parse_params(qs: dict) -> dict:
@@ -36,7 +37,7 @@ def parse_params(qs: dict) -> dict:
         "seq_len": _num(qs, "seq_len", int, 16, 2048),
         "heads": _num(qs, "heads", int, 1, 32),
         "temperature": _num(qs, "temperature", float, 0.1, 5.0),
-        "window": _num(qs, "window", int, 2, 256),
+        "window": _num(qs, "window", int, 1, 256),
     }
 
 
@@ -46,18 +47,13 @@ def get_result(p: dict):
         if key in _CACHE:
             _CACHE.move_to_end(key)
             return _CACHE[key]
-    res = analyze(
-        p["preset_id"],
-        seq_len=p["seq_len"],
-        heads=p["heads"],
-        temperature=p["temperature"],
-        window=p["window"],
-    )
-    with _LOCK:
+        # Rendering and telemetry arrive in parallel for the same input.
+        # Serialize cache misses to avoid duplicate large attention maps.
+        res = analyze(**p)
         _CACHE[key] = res
-        while len(_CACHE) > 8:
+        while len(_CACHE) > 2:
             _CACHE.popitem(last=False)
-    return res
+        return res
 
 
 def build_studio_html() -> str:
@@ -67,6 +63,7 @@ def build_studio_html() -> str:
     defaults = {
         s.preset_id: {
             "seq_len": s.seq_len,
+            "kind": s.kind,
             "heads": s.n_heads,
             "temperature": s.temperature,
             "window": s.window or 16,
@@ -79,13 +76,14 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>attnlab studio</title>
 <style>
+:root { color-scheme: dark; }
  :root { --bg:#05060b; --panel:#0a0c14; --border:#262c40; --text:#e4ecfa; --muted:#808ca6; --accent:#3ce6ff; --amber:#ffaa46; }
  * { box-sizing:border-box; }
  body { margin:0; font-family: ui-monospace, Menlo, monospace; background:var(--bg); color:var(--text); }
  header { padding:14px 22px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
  header h1 { margin:0; font-size:16px; letter-spacing:.1em; } header span { color:var(--accent); font-size:12px; }
  main { display:grid; grid-template-columns:300px 1fr; gap:16px; padding:16px 22px; max-width:1460px; margin:0 auto; }
- .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+ .panel { min-width:0; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
  label { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-top:14px; }
  label strong { color:var(--accent); }
  select, input[type=range] { width:100%; margin-top:6px; }
@@ -96,6 +94,13 @@ def build_studio_html() -> str:
  .preview img { width:100%; border-radius:8px; border:1px solid var(--border); display:block; background:#000; }
  #status { font-size:11px; color:var(--muted); margin-top:10px; }
  pre { font-size:11px; color:var(--muted); white-space:pre-wrap; max-height:260px; overflow:auto; }
+ a.btn[aria-disabled=true] { opacity:.5; pointer-events:none; }
+ pre { overflow-wrap:anywhere; }
+ @media (max-width:760px) {
+   main { grid-template-columns:minmax(0,1fr); padding:12px; }
+   header span { display:none; }
+   pre { max-height:125px; }
+ }
 </style></head><body>
 <header><h1>ATTNLAB STUDIO</h1><span>Self-Attention &middot; RoPE &middot; KV-Cache &middot; FlashAttention Tiling</span></header>
 <main>
@@ -104,17 +109,17 @@ def build_studio_html() -> str:
   <select id="preset">"""
         + options
         + """</select>
-  <label>Sequence Length <strong id="v_seq_len"></strong></label>
-  <input id="seq_len" type="range" min="16" max="2048" step="8"/>
-  <label>Heads <strong id="v_heads"></strong></label>
+  <label for="seq_len"><span id="seq_label">Sequence Length</span><strong id="v_seq_len"></strong></label>
+  <input id="seq_len" type="range" min="16" max="2048" step="1"/>
+  <label for="heads">Heads <strong id="v_heads"></strong></label>
   <input id="heads" type="range" min="1" max="32" step="1"/>
-  <label>Temperature <strong id="v_temperature"></strong></label>
+  <label for="temperature">Temperature <strong id="v_temperature"></strong></label>
   <input id="temperature" type="range" min="0.1" max="5" step="0.1"/>
-  <label>Window Size <strong id="v_window"></strong></label>
-  <input id="window" type="range" min="2" max="128" step="1"/>
+  <label for="window">Window Size <strong id="v_window"></strong></label>
+  <input id="window" type="range" min="1" max="256" step="1"/>
   <div class="row"><button id="run">Analyze</button></div>
-  <div class="row"><a class="btn" id="png">Export PNG</a><a class="btn" id="json">Export JSON</a></div>
-  <div id="status">Ready.</div>
+  <div class="row"><a class="btn" id="png" aria-disabled="true">Export PNG</a><a class="btn" id="json" aria-disabled="true">Export JSON</a></div>
+  <div id="status" role="status">Ready.</div>
   <pre id="tele"></pre>
  </section>
  <section class="panel preview"><img id="view" alt="attnlab preview"/></section>
@@ -125,22 +130,93 @@ const D = """
         + """;
 const $ = (id) => document.getElementById(id);
 const K = ["seq_len","heads","temperature","window"];
-function sync() { for (const k of K) $("v_"+k).textContent = $(k).value; }
-function query() { const o = {preset:$("preset").value}; for (const k of K) o[k] = $(k).value; return new URLSearchParams(o).toString(); }
-function loadDefaults() { const d = D[$("preset").value]; for (const k of K) $(k).value = d[k]; sync(); }
-function run() {
+function isGrid() { return D[$("preset").value].kind === "vit"; }
+function sync() {
+  const size = Number($("seq_len").value);
+  const win = $("window");
+  win.max = win.disabled ? 256 : size;
+  if (Number(win.value) > Number(win.max)) win.value = win.max;
+  for (const k of K) $("v_"+k).textContent = $(k).disabled ? "Not used" : $(k).value;
+  if (isGrid()) {
+    $("v_seq_len").textContent = size + " × " + size + " = " + size * size;
+    $("seq_len").setAttribute("aria-valuetext", size + " by " + size + " patches");
+  } else {
+    $("seq_len").removeAttribute("aria-valuetext");
+  }
+}
+function query() {
+  const o = {preset:$("preset").value};
+  for (const k of K) if (!$(k).disabled) o[k] = $(k).value;
+  // The patch slider moves one whole grid side at a time. All URLs use token counts.
+  if (isGrid()) o.seq_len = Number(o.seq_len) ** 2;
+  return new URLSearchParams(o).toString();
+}
+function loadDefaults() {
+  const d = D[$("preset").value];
+  const limits = { heads:[16,160], flash:[64,2048], window:[32,256], gqa:[16,192], vit:[6,20] };
+  [$("seq_len").min, $("seq_len").max] = limits[d.kind] || [16,2048];
+  $("seq_label").textContent = isGrid() ? "Patch Grid" : "Sequence Length";
+  $("window").disabled = d.kind !== "window";
+  $("temperature").disabled = d.kind === "rope";
+  for (const k of K) $(k).value = d[k];
+  if (isGrid()) $("seq_len").value = Math.sqrt(d.seq_len);
+  sync();
+}
+let revision = 0;
+function disableExports() {
+  for (const k of ["png", "json"]) {
+    $(k).removeAttribute("href");
+    $(k).removeAttribute("download");
+    $(k).setAttribute("aria-disabled", "true");
+  }
+}
+function invalidate() {
+  revision++;
+  disableExports();
+  $("status").textContent = "Parameters changed. Release the slider to update.";
+}
+async function run() {
+  sync();
+  invalidate();
+  const request = revision;
+  const preset = $("preset").value;
   $("status").textContent = "Computing attention on CPU...";
-  const q = query(); const t0 = performance.now();
+  const q = query(), t0 = performance.now();
   const img = new Image();
-  img.onload = () => { $("view").src = img.src; $("status").textContent = "Done in " + ((performance.now()-t0)/1000).toFixed(1) + " s"; };
-  img.onerror = () => { $("status").textContent = "Analysis failed."; };
+  img.alt = $("preset").selectedOptions[0].textContent;
   img.src = "/api/render?" + q;
-  $("png").href = "/api/render?download=1&" + q;
-  $("json").href = "/api/telemetry?download=1&" + q;
-  fetch("/api/telemetry?" + q).then(r => r.json()).then(j => { $("tele").textContent = JSON.stringify(j, null, 1); });
+  try {
+    const [data] = await Promise.all([
+      fetch("/api/telemetry?" + q).then(r => {
+        if (!r.ok) throw new Error("No telemetry");
+        return r.json();
+      }),
+      img.decode()
+    ]);
+    if (request !== revision) return;
+    img.id = "view";
+    $("view").replaceWith(img);
+    $("tele").textContent = JSON.stringify(data, null, 1);
+    $("seq_len").value = isGrid() ? Math.sqrt(data.seq_len) : data.seq_len;
+    if (data.window) $("window").value = data.window;
+    sync();
+    $("png").href = "/api/render?download=1&" + q;
+    $("json").href = "/api/telemetry?download=1&" + q;
+    for (const k of ["png", "json"]) {
+      $(k).setAttribute("download", "attnlab-" + preset + "." + k);
+      $(k).removeAttribute("aria-disabled");
+    }
+    $("status").textContent = "Done in " + ((performance.now()-t0)/1000).toFixed(1) + " s";
+  } catch {
+    if (request !== revision) return;
+    disableExports();
+    $("status").textContent = "Analysis failed. Adjust the settings and retry.";
+    $("view").removeAttribute("src");
+    $("tele").textContent = "";
+  }
 }
 $("preset").onchange = () => { loadDefaults(); run(); };
-for (const k of K) { $(k).oninput = sync; $(k).onchange = run; }
+for (const k of K) { $(k).oninput = () => { invalidate(); sync(); }; $(k).onchange = run; }
 $("run").onclick = run;
 loadDefaults(); run();
 </script></body></html>"""
@@ -179,7 +255,7 @@ def make_handler():
                     name = f"attnlab-{p['preset_id']}.png" if "download" in qs else None
                     self._send(buf.getvalue(), "image/png", name)
                     return
-                body = json.dumps(res.telemetry(), indent=2).encode("utf-8")
+                body = json.dumps(res.telemetry(), indent=2, allow_nan=False).encode("utf-8")
                 name = f"attnlab-{p['preset_id']}.json" if "download" in qs else None
                 self._send(body, "application/json", name)
                 return
