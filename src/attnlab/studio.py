@@ -109,7 +109,7 @@ def build_studio_html() -> str:
   <select id="preset">"""
         + options
         + """</select>
-  <label for="seq_len">Sequence Length <strong id="v_seq_len"></strong></label>
+  <label for="seq_len"><span id="seq_label">Sequence Length</span><strong id="v_seq_len"></strong></label>
   <input id="seq_len" type="range" min="16" max="2048" step="1"/>
   <label for="heads">Heads <strong id="v_heads"></strong></label>
   <input id="heads" type="range" min="1" max="32" step="1"/>
@@ -130,15 +130,36 @@ const D = """
         + """;
 const $ = (id) => document.getElementById(id);
 const K = ["seq_len","heads","temperature","window"];
-function sync() { for (const k of K) $("v_"+k).textContent = $(k).value; }
-function query() { const o = {preset:$("preset").value}; for (const k of K) o[k] = $(k).value; return new URLSearchParams(o).toString(); }
+function isGrid() { return D[$("preset").value].kind === "vit"; }
+function sync() {
+  const size = Number($("seq_len").value);
+  const win = $("window");
+  win.max = win.disabled ? 256 : size;
+  if (Number(win.value) > Number(win.max)) win.value = win.max;
+  for (const k of K) $("v_"+k).textContent = $(k).disabled ? "Not used" : $(k).value;
+  if (isGrid()) {
+    $("v_seq_len").textContent = size + " × " + size + " = " + size * size;
+    $("seq_len").setAttribute("aria-valuetext", size + " by " + size + " patches");
+  } else {
+    $("seq_len").removeAttribute("aria-valuetext");
+  }
+}
+function query() {
+  const o = {preset:$("preset").value};
+  for (const k of K) if (!$(k).disabled) o[k] = $(k).value;
+  // The patch slider moves one whole grid side at a time. All URLs use token counts.
+  if (isGrid()) o.seq_len = Number(o.seq_len) ** 2;
+  return new URLSearchParams(o).toString();
+}
 function loadDefaults() {
   const d = D[$("preset").value];
-  const limits = { heads:[16,160], flash:[64,2048], window:[32,256], gqa:[16,192], vit:[36,400] };
+  const limits = { heads:[16,160], flash:[64,2048], window:[32,256], gqa:[16,192], vit:[6,20] };
   [$("seq_len").min, $("seq_len").max] = limits[d.kind] || [16,2048];
+  $("seq_label").textContent = isGrid() ? "Patch Grid" : "Sequence Length";
   $("window").disabled = d.kind !== "window";
   $("temperature").disabled = d.kind === "rope";
   for (const k of K) $(k).value = d[k];
+  if (isGrid()) $("seq_len").value = Math.sqrt(d.seq_len);
   sync();
 }
 let revision = 0;
@@ -151,6 +172,7 @@ function invalidate() {
   $("status").textContent = "Parameters changed. Release the slider to update.";
 }
 async function run() {
+  sync();
   invalidate();
   const request = revision;
   $("status").textContent = "Computing attention on CPU...";
@@ -170,7 +192,7 @@ async function run() {
     img.id = "view";
     $("view").replaceWith(img);
     $("tele").textContent = JSON.stringify(data, null, 1);
-    $("seq_len").value = data.seq_len;
+    $("seq_len").value = isGrid() ? Math.sqrt(data.seq_len) : data.seq_len;
     if (data.window) $("window").value = data.window;
     sync();
     $("png").href = "/api/render?download=1&" + q;

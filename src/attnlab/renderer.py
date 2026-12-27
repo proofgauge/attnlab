@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from attnlab._delivery import staged
 from attnlab.presets import PRESET_ORDER, Analysis, analyze, get_preset
@@ -21,6 +21,7 @@ AMBER = (255, 170, 70)
 MAGENTA = (255, 90, 190)
 LIME = (140, 255, 120)
 VIOLET = (160, 120, 255)
+MASKED = (9, 10, 17)
 
 _FONT_DIRS = [Path("/usr/share/fonts/truetype/dejavu"), Path("/usr/share/fonts/truetype/liberation")]
 
@@ -63,15 +64,22 @@ def colormap(x: np.ndarray) -> np.ndarray:
 
 
 def heat(w: np.ndarray, gamma: float = 0.45, mask: np.ndarray | None = None, glow: float = 0.0) -> Image.Image:
-    m = np.max(w) if np.max(w) > 0 else 1.0
-    x = (np.clip(w, 0, None) / m) ** gamma
-    rgb = colormap(x)
-    if mask is not None:
-        rgb[~mask] = np.array([9, 10, 17], dtype=np.uint8)
+    """Scale visible values only. Keep masked cells dark even beside bright keys."""
+    values = np.clip(w, 0, None)
+    hidden = None if mask is None else np.logical_not(mask)
+    if hidden is not None:
+        values[hidden] = 0
+    peak = values.max()
+    values = (values / (peak if peak > 0 else 1.0)) ** gamma
+    rgb = colormap(values)
+    if hidden is not None:
+        rgb[hidden] = MASKED
     img = Image.fromarray(rgb, "RGB")
     if glow > 0:
         g = img.filter(ImageFilter.GaussianBlur(glow))
-        img = Image.blend(img, Image.fromarray(np.clip(np.asarray(g, dtype=int) * 1 + np.asarray(img, dtype=int), 0, 255).astype(np.uint8)), 0.55)
+        img = Image.blend(img, ImageChops.add(img, g), 0.55)
+        if hidden is not None:
+            img.paste(MASKED, (0, 0, *img.size), Image.fromarray(hidden))
     return img
 
 
@@ -121,6 +129,7 @@ def chart(
     vlines: list[tuple[float, str]] | None = None,
     title: str | None = None,
     ylim: tuple[float, float] | None = None,
+    index_ticks: bool = False,
 ) -> Image.Image:
     w, h = size
     img = Image.new("RGB", size, PANEL)
@@ -171,9 +180,12 @@ def chart(
         text(d, (left - 6, gy), lab, 10, MUTED, anchor="rm")
     for k in range(5):
         gx = left + pw * k / 4
-        d.line([gx, top, gx, top + ph], fill=(24, 28, 42))
         val = x0 + (x1 - x0) * k / 4
         raw = 10**val if logx else val
+        if index_ticks:
+            raw = round(raw)
+            gx = float(X(raw))
+        d.line([gx, top, gx, top + ph], fill=(24, 28, 42))
         lab = f"{raw / 1024:.0f}K" if raw >= 1024 else f"{raw:.3g}"
         text(d, (gx, top + ph + 4), lab, 10, MUTED, anchor="ma")
     d.rectangle([left, top, left + pw, top + ph], outline=BORDER)
@@ -230,11 +242,10 @@ def _heads_panel(a: Analysis, size, progress: float | None):
         r, c = divmod(i, cols)
         x0, y0 = int(c * cw) + 8, int(r * ch) + 20
         x1, y1 = int((c + 1) * cw) - 8, int((r + 1) * ch) - 6
-        m = W[i].copy()
+        m = W[i]
         vis_mask = np.tril(np.ones_like(m, dtype=bool))
         if upto < n:
             vis_mask[upto:] = False
-            m[upto:] = 0
         hm = heat(m, gamma=0.5, mask=vis_mask, glow=1.2)
         paste_fit(img, hm, (x0, y0, x1, y1))
         text(d, (x0, y0 - 16), f"H{i}  {names[i]}", 12, CYAN if i % 2 == 0 else AMBER, bold=True)
@@ -416,23 +427,23 @@ def _window_panel(a: Analysis, size, progress: float | None):
     mean = W.mean(axis=0)
     upto = n if progress is None else max(2, int(round(progress * n)))
     vis = mask.copy()
-    m = mean.copy()
     if upto < n:
         vis[upto:] = False
-        m[upto:] = 0
     left_w = int(w * 0.55)
     side = min(left_w - 40, h - 44)
-    hm = heat(m, gamma=0.45, mask=vis, glow=1.0)
-    arr = np.asarray(hm).copy()
-    arr[(~mask) & vis] = np.array([12, 13, 22], dtype=np.uint8)
-    hm = Image.fromarray(arr)
+    hm = heat(mean, gamma=0.45, mask=vis, glow=1.0)
     box = paste_fit(img, hm, (34, 26, 34 + side, 26 + side))
-    bx0, by0, bx1, by1 = box
+    bx0, _, bx1, by1 = box
     sx = (bx1 - bx0) / n
     sinks = a.data["sinks"]
-    d.rectangle([bx0, by0, bx0 + sinks * sx, by1], outline=AMBER, width=2)
-    text(d, (bx0 + sinks * sx + 4, by0 + 4), "sink tokens", 10, AMBER)
+    # Keep the annotation outside the data rectangle, including for a narrow sink band.
+    end = bx0 + round(sinks * sx)
+    d.line([bx0, by1 + 8, end - 1, by1 + 8], fill=AMBER, width=2)
+    text(d, (end + 5, by1 + 8), f"sink keys 0–{sinks - 1}", 10, AMBER, anchor="lm")
+    text(d, (bx1, by1 + 8), "rows = queries   columns = keys", 10, MUTED, anchor="rm")
     text(d, (34, 8), f"window W={a.window}, sinks={sinks}  (mean over {W.shape[0]} heads)", 11, TEXT, bold=True)
+    pairs = f"{a.metrics['allowed_pairs']:,} of {a.metrics['causal_pairs']:,} causal pairs"
+    text(d, (left_w - 12, 8), pairs, 11, CYAN, bold=True, anchor="ra")
     # right: per-query receptive field + memory
     rx0 = left_w + 8
     rw = w - rx0 - 8
@@ -452,7 +463,7 @@ def _window_panel(a: Analysis, size, progress: float | None):
         "allowed query-key pairs",
         logx=True,
         logy=True,
-        title="Allowed attention pairs",
+        title="Scaling",
     )
     img.paste(ch, (rx0, 0))
     return img
@@ -583,7 +594,9 @@ def _telemetry_series(a: Analysis) -> list[tuple[str, np.ndarray, tuple[int, int
         mean = W.mean(axis=0)
         sinks = a.data["sinks"]
         out.append(("sink mass", np.stack([x, mean[:, :sinks].sum(axis=1)], axis=1), AMBER, ""))
-        out.append(("entropy", np.stack([x, attention_rows(mean) / max(attention_rows(mean).max(), 1e-9)], axis=1), CYAN, ""))
+        entropy = attention_rows(mean)
+        scaled = entropy / max(entropy.max(), 1e-9)
+        out.append(("map entropy / peak", np.stack([x, scaled], axis=1), CYAN, ""))
         return out
     W = a.data["weights"]
     g = a.data["grid"]
@@ -624,7 +637,11 @@ def _strip(a: Analysis, size: tuple[int, int]) -> Image.Image:
         "window": "fraction",
         "vit": "mass",
     }[a.preset.kind]
-    return chart((w, h), tuples, xlabel, ylabel, logx=logx, logy=logy)
+    return chart(
+        (w, h), tuples, xlabel, ylabel, logx=logx, logy=logy,
+        index_ticks=a.preset.kind in {"heads", "window", "vit", "gqa"},
+        ylim=(0.0, 1.0) if a.preset.kind in {"window", "vit"} else None,
+    )
 
 
 def compose_panel(a: Analysis, width: int = 960, height: int = 540, progress: float | None = None, header: bool = True) -> Image.Image:

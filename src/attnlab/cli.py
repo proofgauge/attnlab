@@ -7,6 +7,8 @@ import json
 import math
 from pathlib import Path
 
+from PIL import Image
+
 from attnlab._delivery import staged
 from attnlab.presets import PRESET_ORDER, analyze, list_presets
 from attnlab.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -91,6 +93,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         print(text)
         return 0 if report["passed"] else 1
     if args.command in ("analyze", "render"):
+        if args.json is not None:
+            suffix = Path(args.json).suffix.lower()
+            if not args.json or (suffix and suffix != ".json" and suffix in Image.registered_extensions()):
+                parser.error("--json needs a report filename, such as metrics.json")
         for key, value in _kw(args).items():
             if value is not None and (value <= 0 or not math.isfinite(value)):
                 parser.error(f"--{key.replace('_', '-')} must be finite and positive")

@@ -102,9 +102,41 @@ attnlab studio --port 8765
 
 Overrides for `analyze` / `render`: `--seq-len`, `--heads`, `--temperature`, `--window`.
 
+### Read a small window heatmap
+
+Export the picture and the counts for a 32-by-32 example.
+
+```sh
+attnlab render --preset sliding-window-sink --seq-len 32 --heads 2 --window 3 \
+  --out examples/window.png --json examples/window.json
+python -m pytest tests/test_heatmap_exports.py
+```
+
+Rows are queries and columns are keys, both starting at zero. The amber
+bar marks the first four keys. Each query can also use its current key and
+the previous two. A key in both groups counts once, and future keys stay
+hidden. The first seven rows contain 1 through 7 visible cells. Each of
+the remaining 25 rows contains 7. That gives **203 allowed pairs out of
+528 causal pairs**, leaving 821 masked cells in the full square.
+
+The map averages the two heads and scales colors against the largest
+visible weight. The glow is decorative. Masked cells keep RGB (9, 10, 17)
+in the full-size PNG, and the sink label sits outside the matrix. Read
+the JSON counts when resizing or compressing the image, since resampling
+can mix neighboring colors. The bottom strip plots the mass on the four
+sink keys and the map's row entropy divided by its peak. The chart to the
+right illustrates how pair counts scale at longer sequence lengths.
+
 ## Studio
 
 `attnlab studio` serves a dark local console on `http://127.0.0.1:8765` with a preset selector, sliders for **Sequence Length**, **Heads**, **Temperature** and **Window Size**, live telemetry JSON, and one-click **PNG** and **JSON** export.
+
+In **Vision Transformer Patches**, the **Patch Grid** slider changes the
+side length. One right-arrow press takes a 14 × 14 grid to 15 × 15. The
+preview, download URLs and JSON all use 225 patches. To reproduce that
+selection on the command line, use `--seq-len 225`. In **Sliding Window +
+Attention Sink**, shortening the sequence also caps the window size.
+Export links are disabled while a new selection loads.
 
 ## Python API
 
@@ -146,17 +178,20 @@ MIT
 To test the native menu colors, form labels and preview at eight window widths,
 start Studio on loopback and pass its printed URL to the test. Run this from
 the repository root with Node.js, Playwright and its Chromium browser installed
-for testing.
+for testing. The test also changes the patch grid with the keyboard and checks
+the downloaded window image and JSON against the displayed results.
 
 ```sh
-node tests/check-studio.cjs http://127.0.0.1:8000/
+node tests/check-studio.cjs http://127.0.0.1:8765/
 ```
 
 Set `STUDIO_BROWSER` to `webkit` or `firefox` to use that Playwright browser.
 
 ## Saving images and reports
 
-Use separate filenames for the image and its optional JSON report. The CLI checks
+Use separate filenames for the image and its optional JSON report. On
+`render` and `analyze`, `--json` rejects image extensions recognized by Pillow
+to protect a previous slide from an accidental overwrite. The CLI checks
 both destinations before drawing. It rejects directories, links and overlapping
 paths. It creates missing parent directories and writes temporary files beside
 each destination. An interrupted image write leaves the previous file intact.

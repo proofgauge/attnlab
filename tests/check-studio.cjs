@@ -2,6 +2,75 @@
 const assert = require("node:assert/strict");
 const { chromium, firefox, webkit } = require("playwright");
 
+async function download(page, id) {
+  const [file] = await Promise.all([page.waitForEvent("download"), page.locator(id).click()]);
+  const stream = await file.createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+async function checkMatrix(page, root) {
+  await page.locator("#preset").selectOption("bidirectional-vit-patch");
+  const length = page.locator("#seq_len");
+  assert.equal(await length.inputValue(), "14");
+  await length.press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector("#json").hasAttribute("href") &&
+    JSON.parse(document.querySelector("#tele").textContent).seq_len === 225);
+  assert.equal(await page.locator("#v_seq_len").textContent(), "15 × 15 = 225");
+  const grid = new URL(await page.locator("#json").getAttribute("href"), root);
+  assert.equal(grid.searchParams.get("seq_len"), "225");
+  assert.equal(grid.searchParams.has("window"), false);
+
+  await page.locator("#preset").selectOption("sliding-window-sink");
+  const disabled = await page.evaluate(() => {
+    for (const [id, value] of [["seq_len", 32], ["heads", 2], ["window", 3]]) {
+      const input = document.getElementById(id);
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    return ["png", "json"].every(id => !document.getElementById(id).hasAttribute("href"));
+  });
+  assert.ok(disabled, "Changing a slider must invalidate both downloads");
+  assert.equal(await page.locator("#window").getAttribute("max"), "32");
+  await page.locator("#run").click();
+  await page.waitForFunction(() => document.querySelector("#json").hasAttribute("href"));
+  const shown = JSON.parse(await page.locator("#tele").textContent());
+  assert.equal(shown.seq_len, 32);
+  assert.equal(shown.window, 3);
+  assert.equal(shown.heads, 2);
+  assert.equal(shown.allowed_pairs, 203);
+  assert.equal(shown.causal_pairs, 528);
+  const preview = new URL(await page.locator("#view").getAttribute("src"), root);
+  for (const id of ["#png", "#json"]) {
+    const target = new URL(await page.locator(id).getAttribute("href"), root);
+    target.searchParams.delete("download");
+    assert.equal(target.search, preview.search);
+  }
+  const report = JSON.parse((await download(page, "#json")).toString("utf8"));
+  assert.deepEqual(report, shown);
+  const png = await download(page, "#png");
+  assert.equal(png.readUInt32BE(16), 960);
+  assert.equal(png.readUInt32BE(20), 540);
+  // Compare the decoded download against every pixel of the displayed image.
+  const match = await page.evaluate(async encoded => {
+    const image = new Image();
+    image.src = "data:image/png;base64," + encoded;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext("2d", {willReadFrequently:true});
+    function pixels(source) {
+      ctx.drawImage(source, 0, 0);
+      return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    }
+    const wanted = pixels(document.querySelector("#view"));
+    return pixels(image).every((v, i) => v === wanted[i]);
+  }, png.toString("base64"));
+  assert.ok(match, "Preview and exported PNG differ");
+}
+
 async function main() {
   const root = new URL(process.argv[2]);
   assert.equal(root.protocol, "http:");
@@ -50,13 +119,14 @@ async function main() {
       assert.equal(view.pageWidth, width);
       assert.ok(view.preview >= Math.min(200, width * 0.6), JSON.stringify(view));
     }
+    await checkMatrix(page, root);
     assert.deepEqual(errors, []);
     const schemes = await page.locator("select").evaluateAll(fields =>
       fields.map(field => getComputedStyle(field).colorScheme));
     assert.ok(schemes.length > 0, "Expected a native menu");
     assert.ok(schemes.every(s => s.split(" ").includes("dark")),
       "Use a dark native menu background with the light Studio text");
-    console.log("Studio passed at eight widths");
+    console.log(engine + " Studio passed at eight widths with matching PNG and JSON exports");
   } finally {
     await browser.close();
   }
