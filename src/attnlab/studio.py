@@ -118,7 +118,7 @@ def build_studio_html() -> str:
   <label for="window">Window Size <strong id="v_window"></strong></label>
   <input id="window" type="range" min="1" max="256" step="1"/>
   <div class="row"><button id="run">Analyze</button></div>
-  <div class="row"><a class="btn" id="png">Export PNG</a><a class="btn" id="json">Export JSON</a></div>
+  <div class="row"><a class="btn" id="png" aria-disabled="true">Export PNG</a><a class="btn" id="json" aria-disabled="true">Export JSON</a></div>
   <div id="status" role="status">Ready.</div>
   <pre id="tele"></pre>
  </section>
@@ -163,18 +163,23 @@ function loadDefaults() {
   sync();
 }
 let revision = 0;
-function invalidate() {
-  revision++;
+function disableExports() {
   for (const k of ["png", "json"]) {
     $(k).removeAttribute("href");
+    $(k).removeAttribute("download");
     $(k).setAttribute("aria-disabled", "true");
   }
+}
+function invalidate() {
+  revision++;
+  disableExports();
   $("status").textContent = "Parameters changed. Release the slider to update.";
 }
 async function run() {
   sync();
   invalidate();
   const request = revision;
+  const preset = $("preset").value;
   $("status").textContent = "Computing attention on CPU...";
   const q = query(), t0 = performance.now();
   const img = new Image();
@@ -197,10 +202,14 @@ async function run() {
     sync();
     $("png").href = "/api/render?download=1&" + q;
     $("json").href = "/api/telemetry?download=1&" + q;
-    for (const k of ["png", "json"]) $(k).removeAttribute("aria-disabled");
+    for (const k of ["png", "json"]) {
+      $(k).setAttribute("download", "attnlab-" + preset + "." + k);
+      $(k).removeAttribute("aria-disabled");
+    }
     $("status").textContent = "Done in " + ((performance.now()-t0)/1000).toFixed(1) + " s";
   } catch {
     if (request !== revision) return;
+    disableExports();
     $("status").textContent = "Analysis failed. Adjust the settings and retry.";
     $("view").removeAttribute("src");
     $("tele").textContent = "";

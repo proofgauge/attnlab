@@ -136,7 +136,13 @@ side length. One right-arrow press takes a 14 × 14 grid to 15 × 15. The
 preview, download URLs and JSON all use 225 patches. To reproduce that
 selection on the command line, use `--seq-len 225`. In **Sliding Window +
 Attention Sink**, shortening the sequence also caps the window size.
-Export links are disabled while a new selection loads.
+
+Both exports keep Studio open with the current sliders and preview. For
+example, **Sliding Window + Attention Sink** suggests
+`attnlab-sliding-window-sink.png` and `attnlab-sliding-window-sink.json`.
+Your browser may rename a file if a copy already exists. Editing a control
+clears both links and filenames until the preview and telemetry are ready.
+If analysis fails, adjust the settings and choose **Analyze** to retry.
 
 ## Python API
 
@@ -178,14 +184,20 @@ MIT
 To test the native menu colors, form labels and preview at eight window widths,
 start Studio on loopback and pass its printed URL to the test. Run this from
 the repository root with Node.js, Playwright and its Chromium browser installed
-for testing. The test also changes the patch grid with the keyboard and checks
-the downloaded window image and JSON against the displayed results.
+for testing. The test changes the patch grid with the keyboard, checks both
+suggested filenames and compares the downloaded window image and JSON with
+the displayed results. It also checks that the page and settings survive each
+download.
 
 ```sh
 node tests/check-studio.cjs http://127.0.0.1:8765/
 ```
 
 Set `STUDIO_BROWSER` to `webkit` or `firefox` to use that Playwright browser.
+With Node.js on your path, `python -m pytest tests/test_download_links.py`
+checks attachment headers and runs the embedded script with simulated
+responses, including a late result and a failed request. This test uses no
+network or browser.
 
 ## Saving images and reports
 

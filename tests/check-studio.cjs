@@ -2,11 +2,24 @@
 const assert = require("node:assert/strict");
 const { chromium, firefox, webkit } = require("playwright");
 
-async function download(page, id) {
+function studioState(page) {
+  return page.evaluate(() => ({
+    url: location.href,
+    preview: document.querySelector("#view").src,
+    telemetry: document.querySelector("#tele").textContent,
+    fields: [...document.querySelectorAll("select, input")].map(el => [el.id, el.value, el.disabled]),
+  }));
+}
+
+async function download(page, id, expectedName) {
+  const before = await studioState(page);
+  assert.equal(await page.locator(id).getAttribute("download"), expectedName);
   const [file] = await Promise.all([page.waitForEvent("download"), page.locator(id).click()]);
+  assert.equal(file.suggestedFilename(), expectedName);
   const stream = await file.createReadStream();
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
+  assert.deepEqual(await studioState(page), before, expectedName + " changed the Studio page or settings");
   return Buffer.concat(chunks);
 }
 
@@ -21,6 +34,9 @@ async function checkMatrix(page, root) {
   const grid = new URL(await page.locator("#json").getAttribute("href"), root);
   assert.equal(grid.searchParams.get("seq_len"), "225");
   assert.equal(grid.searchParams.has("window"), false);
+  for (const ext of ["png", "json"]) {
+    assert.equal(await page.locator("#" + ext).getAttribute("download"), "attnlab-bidirectional-vit-patch." + ext);
+  }
 
   await page.locator("#preset").selectOption("sliding-window-sink");
   const disabled = await page.evaluate(() => {
@@ -29,7 +45,11 @@ async function checkMatrix(page, root) {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }
-    return ["png", "json"].every(id => !document.getElementById(id).hasAttribute("href"));
+    return ["png", "json"].every(id => {
+      const link = document.getElementById(id);
+      return !link.hasAttribute("href") && !link.hasAttribute("download") &&
+        link.getAttribute("aria-disabled") === "true";
+    });
   });
   assert.ok(disabled, "Changing a slider must invalidate both downloads");
   assert.equal(await page.locator("#window").getAttribute("max"), "32");
@@ -44,12 +64,13 @@ async function checkMatrix(page, root) {
   const preview = new URL(await page.locator("#view").getAttribute("src"), root);
   for (const id of ["#png", "#json"]) {
     const target = new URL(await page.locator(id).getAttribute("href"), root);
+    assert.equal(target.searchParams.get("download"), "1");
     target.searchParams.delete("download");
     assert.equal(target.search, preview.search);
   }
-  const report = JSON.parse((await download(page, "#json")).toString("utf8"));
+  const report = JSON.parse((await download(page, "#json", "attnlab-sliding-window-sink.json")).toString("utf8"));
   assert.deepEqual(report, shown);
-  const png = await download(page, "#png");
+  const png = await download(page, "#png", "attnlab-sliding-window-sink.png");
   assert.equal(png.readUInt32BE(16), 960);
   assert.equal(png.readUInt32BE(20), 540);
   // Compare the decoded download against every pixel of the displayed image.
